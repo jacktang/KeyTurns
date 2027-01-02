@@ -11,7 +11,7 @@ One command rotates a small real system, survives being killed at any point, and
 keyturns rotate sys01-dev
 ```
 
-The demonstration system is a Docker Compose backend that reads a `.env` file and uses PostgreSQL, Redis and one manually issued API token.
+The demonstration system is a Docker Compose backend that reads a `.env` file and uses PostgreSQL, Redis, a GitHub token and a DeepSeek API key.
 
 ## 2. Scope
 
@@ -19,13 +19,13 @@ The demonstration system is a Docker Compose backend that reads a `.env` file an
 |---|---|
 | One host, one user-run CLI | Daemon, HTTP API, MCP |
 | `coordinated` rotation and `kill` for one system | `rolling`, `--all`, `kill --all`, scheduling |
-| Providers: `postgres`, `redis`, `manual` | GitHub App, cloud providers, SSH |
+| Providers: `postgres`, `redis`, `github-pat`, `deepseek`, `manual` | GitHub App, cloud providers, SSH |
 | Output: `dotenv` | Structured templates, Kubernetes, `process-env` |
 | Reload: `compose`, `command` | `agent-runtime`, remote hosts |
 | Local encrypted vault | External secrets managers |
 | SQLite journal | Shared or remote state |
 
-`manual` covers any credential a person creates, including a GitHub personal access token. It proves the human-in-the-loop path without depending on one vendor's API.
+Renewing the GitHub token and the DeepSeek key is **not fully automatic**: a person creates each new value. `github-pat` and `deepseek` build on the same operator flow as `manual`, which stays for other credentials, and add provider-specific checks.
 
 **Difference from ARCH_DESIGN.md:** §18 recommends a local daemon and CLI. The MVP has no daemon. A per-system lock file prevents concurrent operations, and the journal makes a restart safe.
 
@@ -39,7 +39,7 @@ flowchart TD
     CLI --> AD["keyturns-adapters"]
     AD --> CORE
     STORE --> CORE
-    AD --> P["Providers: postgres, redis, manual"]
+    AD --> P["Providers: postgres, redis, github-pat, deepseek, manual"]
     AD --> O["Outputs: dotenv"]
     AD --> C["Consumers: compose, command"]
 ```
@@ -138,13 +138,15 @@ spec:
         admin_ref: keychain://keyturns/sys01-dev/redis-admin
         user: app
 
-    - name: api_token
-      provider: manual
+    - name: github
+      provider: github-pat
       config:
-        instructions: Create a new token in the provider console.
-        probe:
-          url: https://api.example.com/me
-          bearer: true
+        verify_repos: [jacktang/KeyTurns]
+        revoke: api            # or "operator" to delete it by hand
+
+    - name: deepseek
+      provider: deepseek
+      config: {}
 
   outputs:
     - name: backend-env
@@ -155,7 +157,8 @@ spec:
         DATABASE_USER: db.username
         DATABASE_PASSWORD: db.password
         REDIS_PASSWORD: cache.password
-        API_TOKEN: api_token.value
+        GITHUB_TOKEN: github.value
+        DEEPSEEK_API_KEY: deepseek.value
 
   consumers:
     - name: backend
@@ -233,6 +236,25 @@ Steps run one at a time. Parallel execution can come later without changing the 
 - **Verify:** call the probe URL with the new value.
 - **Retire:** pause while the operator deletes the old value, then probe it. A rejection is `verified`; without a probe the result is `unverifiable`.
 
+### 7.4 GitHub personal access token
+
+- **Ready:** pause and ask for a new token, listing the permissions and expiry to choose. GitHub offers no API that creates one.
+- **Verify:** call `GET https://api.github.com/user`, then check access to each repository in `verify_repos`. A token can authenticate and still lack permission, organization approval or SSO authorization. Write access is not proven by a read.
+- **Retire:** after commit, submit the old token to [`POST /credentials/revoke`](https://docs.github.com/en/rest/credentials/revoke), then probe until it is rejected. This step needs no person.
+- **Caveats:** the endpoint is documented for exposed tokens, is sent without authentication, is limited to 60 requests per hour and cannot be undone. GitHub notifies the token's owner. Set `revoke: operator` to avoid it.
+- **Scope:** classic and fine-grained tokens on github.com. GitHub App installation tokens are a later adapter.
+
+### 7.5 DeepSeek API key
+
+- **Ready:** pause and ask for a new key from [the DeepSeek platform](https://platform.deepseek.com/api_keys). The API documentation shows no endpoint for creating or deleting keys.
+- **Verify:** call `GET https://api.deepseek.com/models` with the new key. This uses no model tokens.
+- **Retire:** pause while the operator deletes the old key, then probe until it is rejected. If it still works at the timeout, report `PartiallyRetired`.
+- **Caveat:** how quickly deletion takes effect is not documented here and must be measured.
+
+### 7.6 Tokens outside the outputs
+
+A GitHub token is often also stored by `gh`, a Git credential helper or a remote URL. KeyTurns updates only declared outputs, and revoking the old token breaks any other copy. Declare each one as a consumer before the first rotation; `--dry-run` repeats this warning.
+
 ## 8. State and secrets
 
 **Journal (SQLite, with versioned migrations):**
@@ -258,6 +280,8 @@ An action is written as started before any side effect and updated after it. A s
 |---|---|
 | PostgreSQL | `NOLOGIN` on both roles and terminate their backends |
 | Redis | Turn the user off, remove all passwords, disconnect its clients |
+| GitHub token | Revoke old and pending tokens through the API, or ask the operator if `revoke: operator`, then probe |
+| DeepSeek key | Tell the operator to delete old and pending keys, then probe them |
 | Manual | Tell the operator to delete old and pending values, then probe them |
 
 Admin access is used last and is not revoked by the MVP; the report says so. The system is then marked `Killed`. The next `rotate` rebuilds access and states that there is no overlap.
@@ -292,7 +316,7 @@ Every command offers `--json`, so a later MCP server or CI job has a stable inte
 | M1 Engine | Core types, journal, state machine, simulated adapters | Killing the process at every journal boundary, then resuming, ends correctly |
 | M2 First real path | Vault, `postgres`, `dotenv`, `compose`, `adopt` | A Compose app rotates, serves requests again, and the old login is rejected |
 | M3 Second provider | `redis`, `abort`, `kill` | No engine changes needed to add Redis |
-| M4 Human path | `manual`, approval, audit report | A token rotation pauses, resumes and reports the right evidence strength |
+| M4 Tokens | `manual`, `github-pat`, `deepseek`, approval, audit report | Both tokens renew with pause and resume, the backend uses the new values and the old ones are rejected |
 
 M3 is also the test of extensibility. If adding Redis forces engine changes, fix the traits before going further.
 
@@ -301,4 +325,5 @@ M3 is also the test of extensibility. If adding Redis forces engine changes, fix
 1. Is PostgreSQL what the first real application uses? If not, choose its database for M2.
 2. Must the MVP run on macOS, Linux or both? This affects the keychain and the separate-user setup.
 3. Can the target application recreate its service with an acceptable pause? One Compose instance has downtime during recreation, so uninterrupted service needs two instances or client retries.
-4. Is a GitHub App adapter more useful than `manual` for your workflow?
+4. Would a GitHub App serve your workflow? Its installation tokens can be issued automatically.
+5. Which programs besides the backend use the GitHub token and DeepSeek key?
