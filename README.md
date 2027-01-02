@@ -14,6 +14,8 @@ The goal is simple:
 
 > One system. One rotation command. Every registered component. A new generation of trust.
 
+Some providers only let a person create a replacement credential. For those, the rotation pauses, asks the operator, then continues.
+
 > **Project status:** Early design / pre-MVP. The architecture and interfaces described here are proposals, not a claim that all integrations or guarantees are implemented.
 
 ## Why KeyTurns?
@@ -90,56 +92,40 @@ metadata:
 
 spec:
   components:
-    - name: source-control
-      type: development-service
-      resources:
-        - github
+    - name: postgres
+      type: database
+      credentials:
+        - name: app_login
+          provider: postgres
+          class: mintable
+          roles: [app_a, app_b]
+          vault_ref: vault://sys01-dev/postgres/app_login
 
-    - name: database
-      type: data-service
-      resources:
-        - postgres
-        - redis
+  outputs:
+    - name: backend-env
+      type: dotenv
+      template: ./templates/backend.env.tpl
+      destination: /path/to/proj/.env
+      mode: "0600"
+      bindings:
+        DATABASE_USER: postgres.app_login.username
+        DATABASE_PASSWORD: postgres.app_login.password
 
-    - name: sandbox
-      type: execution-environment
-      resources:
-        - docker
-
-    - name: agent-runtime
-      type: agent-environment
-      resources:
-        - claude
-        - codex
-        - pi
-
-    - name: tools
-      type: tool-environment
-      resources:
-        - mcp
+  consumers:
+    - name: backend-service
+      component: postgres
+      outputs: [backend-env]
+      reload:
+        type: compose-recreate
+        service: backend
+      cutover_checks: [recreated-after-write, postgres-session-user]
 
   rotation:
     strategy: coordinated
     failure_policy: halt-and-reconcile
-
-    propagation:
-      parallel: true
-      verify_consumers: true
-
-    verification:
-      require_all_components: true
-      require_all_consumers: true
-      stabilization_period: 60s
-
-    revocation:
-      previous_generation: after_commit
-      verify_revoked: true
-
-  recovery:
-    max_retries: 3
 ```
 
-This is an illustrative schema. The final schema will be versioned and validated by the CLI.
+This is an illustrative, shortened schema. See [the manifest design](docs/ARCH_DESIGN.md#5-system-manifest) for the full example. The final schema will be versioned and validated by the CLI.
 
 ## CLI vision
 
@@ -158,6 +144,9 @@ keyturns rotate sys01-dev --dry-run
 
 # Rotate the entire system
 keyturns rotate sys01-dev
+
+# Rotate one dependency group at a time
+keyturns rotate sys01-dev --mode rolling
 
 # Rotate all registered systems
 keyturns rotate --all
@@ -208,17 +197,13 @@ keyturns/
 │   ├── keyturns-vault/      # Encrypted credential material
 │   ├── keyturns-audit/      # Append-only audit events and evidence
 │   ├── keyturns-adapter/    # Adapter interfaces and registry
+│   ├── keyturns-delivery/   # Rendering and output staging
 │   ├── keyturns-runtime/    # Runtime, scheduling and execution
 │   ├── keyturns-cli/        # CLI
 │   └── keyturns-mcp/        # Optional MCP interface
 ├── adapters/
-│   ├── github/
-│   ├── postgres/
-│   ├── docker/
-│   ├── aws/
-│   ├── cloudflare/
-│   ├── redis/
-│   └── ssh/
+│   ├── providers/           # github, postgres, redis, aws, cloudflare, ssh
+│   └── delivery/            # dotenv, template, file, docker-compose, ...
 ├── examples/
 ├── tests/
 │   ├── integration/
@@ -227,10 +212,10 @@ keyturns/
 │   └── system-rotation/
 └── docs/
     ├── ARCH_DESIGN.md
-    └── rotation-protocol.md
+    └── rotation-protocol.md  # planned
 ```
 
-See [`ARCH_DESIGN.md`](ARCH_DESIGN.md) for the proposed architecture and execution model.
+See [`ARCH_DESIGN.md`](docs/ARCH_DESIGN.md) for the proposed architecture and execution model.
 
 ## MVP scope
 
@@ -244,7 +229,7 @@ The MVP should prove system-level orchestration before expanding the adapter eco
 - [ ] Implement a dependency-aware orchestration engine.
 - [ ] Build simulated adapters for deterministic integration and failure-injection tests.
 - [ ] Implement dry-run planning and human-readable operation reports.
-- [ ] Add initial real integrations: PostgreSQL, GitHub, and Docker.
+- [ ] Add initial real integrations: PostgreSQL, Docker Compose with `.env` delivery, Redis, and GitHub.
 - [ ] Implement consumer propagation and verification.
 - [ ] Implement resume and reconcile workflows.
 - [ ] Add audit events and encrypted local credential storage.
@@ -255,8 +240,9 @@ The MVP should prove system-level orchestration before expanding the adapter eco
 | Integration | What it tests |
 |---|---|
 | PostgreSQL | Credential creation, overlapping identities, database authentication and revocation |
-| GitHub | External API credential lifecycle and provider capability limitations |
-| Docker | Updating runtime configuration, restarting consumers, and verifying cutover |
+| Docker Compose and `.env` | Rendering outputs, recreating services, and verifying cutover |
+| Redis | Password overlap and cutover with limited provider evidence |
+| GitHub | Operator-replaced credentials and provider capability limitations |
 
 The MVP must clearly report unsupported resources. A system rotation should not be marked fully successful if required components or consumers were excluded or could not be verified.
 
@@ -269,6 +255,8 @@ Important constraints:
 - Provider APIs differ. Some allow overlapping credentials; others require disruptive replacement.
 - A credential copied outside registered consumers may remain in use or exposed.
 - Updating a secret store does not prove that every running process has reloaded it.
+- Changing or revoking a credential may not end sessions it already opened.
+- Anyone who can edit a manifest or template could redirect secrets, so changes need approval.
 - Revocation propagation and provider-side invalidation may be eventually consistent.
 - Rollback is not always possible after an old credential has been revoked. Recovery may require a forward rotation.
 - KeyTurns itself becomes security-sensitive infrastructure and must protect its control credentials, state database, vault, and audit trail.
