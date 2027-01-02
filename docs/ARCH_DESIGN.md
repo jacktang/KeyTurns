@@ -275,9 +275,10 @@ Audit events should avoid secret values and sensitive provider responses.
 
 ## 5. System manifest
 
-A system is declared through a versioned manifest.
+A system is declared through a versioned manifest. The manifest declares both
+credential ownership and the outputs into which credentials are rendered.
 
-Illustrative example:
+Illustrative example for `sys01-dev`:
 
 ```yaml
 apiVersion: keyturns.dev/v1
@@ -288,33 +289,41 @@ metadata:
 
 spec:
   components:
-    - name: source-control
-      type: development-service
-      resources:
-        - github
+    - name: postgres
+      type: database
+      credentials:
+        - name: database_password
+          provider: postgres
+          vault_ref: vault://sys01-dev/postgres/password
+        - name: database_url
+          provider: derived
+          # Optional derived credential/configuration reference. The URL can
+          # alternatively be assembled directly in an output template.
 
-    - name: database
-      type: data-service
-      resources:
-        - postgres
-        - redis
+    - name: redis
+      type: cache
+      credentials:
+        - name: password
+          provider: redis
+          vault_ref: vault://sys01-dev/redis/password
 
-    - name: sandbox
-      type: execution-environment
-      resources:
-        - docker
+  outputs:
+    - name: backend-env
+      type: dotenv
+      template: ./templates/backend.env.tpl
+      destination: /path/to/proj/.env
+      mode: "0600"
+      bindings:
+        DATABASE_PASSWORD: postgres.database_password
+        REDIS_PASSWORD: redis.password
 
-    - name: agent-runtime
-      type: agent-environment
-      resources:
-        - claude
-        - codex
-        - pi
-
-    - name: tools
-      type: tool-environment
-      resources:
-        - mcp
+    - name: agent-env
+      type: dotenv
+      template: ./templates/agent.env.tpl
+      destination: /path/to/agent/.env
+      mode: "0600"
+      bindings:
+        DATABASE_PASSWORD: postgres.database_password
 
   rotation:
     strategy: coordinated
@@ -337,9 +346,152 @@ spec:
     max_retries: 3
 ```
 
-The final schema should add stable component and consumer IDs, adapter configuration references, dependency declarations, ownership, secret-store destinations, timeouts, approval requirements, and explicit exclusions.
+The `outputs` section describes materialized configuration destinations. Each
+output has a template, a destination, and an explicit `bindings` map. A binding
+maps a placeholder name (without braces) to a credential reference. The same
+credential may be bound into multiple outputs, and one placeholder may appear
+multiple times within a template.
 
-Secrets should not be embedded directly in the manifest. The manifest should refer to a vault entry or external secret reference.
+Secrets should not be embedded directly in the manifest. The manifest should
+refer to a vault entry or external secret reference. A template may be a
+separate file or another supported template source; the destination is the
+location KeyTurns writes after rendering.
+
+### 5.1 Inline credential placeholders and output bindings
+
+KeyTurns uses `{VARIABLE}` as its standard inline placeholder syntax. A
+placeholder can occupy an entire value or appear inside a larger string. This
+allows a template to assemble connection strings and other configuration
+values without requiring a separate credential for every composed value.
+
+Example `templates/backend.env.tpl`:
+
+```dotenv
+DATABASE_URL=postgres://admin:{DATABASE_PASSWORD}@localhost:5432/mydb
+REDIS_URL=redis://:{REDIS_PASSWORD}@localhost:6379
+GITHUB_TOKEN={GITHUB_TOKEN}
+```
+
+Corresponding manifest bindings:
+
+```yaml
+outputs:
+  - name: backend-env
+    type: dotenv
+    template: ./templates/backend.env.tpl
+    destination: /path/to/proj/.env
+    bindings:
+      DATABASE_PASSWORD: postgres.database_password
+      REDIS_PASSWORD: redis.password
+      GITHUB_TOKEN: github.access_token
+```
+
+After resolving the credential references for the target generation, KeyTurns
+renders every occurrence of each placeholder. The resulting output is
+conceptually:
+
+```dotenv
+DATABASE_URL=postgres://admin:generated-db-password@localhost:5432/mydb
+REDIS_URL=redis://:generated-redis-password@localhost:6379
+GITHUB_TOKEN=generated-github-token
+```
+
+The example values above are illustrative only; actual secret values are
+resolved from the vault at runtime and must never be written into the manifest.
+
+The binding map is intentionally separate from the destination:
+
+- **Placeholder:** `{DATABASE_PASSWORD}` in the template.
+- **Binding:** `DATABASE_PASSWORD: postgres.database_password`.
+- **Credential reference:** the logical credential and its generation-specific
+  vault version.
+- **Output destination:** `/path/to/proj/.env`.
+
+The same placeholder name can be used in different output templates and bound
+to the same credential, while each output can have its own destination and
+format-specific renderer. Output bindings are explicit; KeyTurns must not
+implicitly expose every credential to every output.
+
+### 5.2 Rendering and validation rules
+
+The delivery pipeline is:
+
+```text
+Load template
+    -> discover placeholders
+    -> validate placeholder/binding relationships
+    -> resolve generation-specific credential references from the vault
+    -> render using the output-format renderer
+    -> validate rendered output and unresolved placeholders
+    -> stage destination
+    -> activate output / restart consumer when required
+    -> verify consumer cutover
+```
+
+The renderer must enforce these rules:
+
+1. Replace every occurrence of a declared placeholder, including occurrences
+   embedded in larger strings.
+2. Fail closed when a template contains an unresolved placeholder. Never
+   silently leave `{VARIABLE}` in a production output.
+3. Reject missing bindings. Unused bindings should be reported and should be
+   an error in strict mode.
+4. Perform one-pass substitution. Text inside a resolved secret is data and
+   must not be recursively interpreted as another placeholder.
+5. Keep plaintext values in memory only for the minimum required lifetime;
+   never include them in logs, errors, traces, audit events, or operation
+   journal records.
+6. Validate output-format escaping and serialization. For example, dotenv
+   values containing whitespace, quotes, `#`, or newlines must be encoded
+   according to the selected dotenv format rather than inserted unsafely.
+7. Support explicit, allow-listed transforms where context requires them,
+   such as URL-component encoding for a password embedded in a connection URL.
+   Transforms must be declared in the template or binding and must not be
+   inferred from the secret value.
+8. Preserve unrelated template content. Do not silently merge arbitrary
+   untrusted content into a secret-bearing output.
+
+For example, when a password is embedded as a URL component, a template may
+use an explicit URL-encoding transform if the selected template syntax and
+renderer support it:
+
+```text
+postgres://admin:{DATABASE_PASSWORD|urlencode}@db:5432/app
+```
+
+The initial implementation may support only `{VARIABLE}` and add the
+allow-listed transform syntax as a later extension. It must not pretend raw
+string substitution is safe for every syntactic context.
+
+A destination is an output, not the authoritative secret store. The vault
+remains the source of secret material; the output is a generation-specific
+materialization that can be inspected for drift without exposing its contents.
+
+### 5.3 Output types and delivery behavior
+
+The placeholder and binding model is format-neutral. Initial output types may
+include:
+
+| Output type | Typical destination | Delivery behavior |
+|---|---|---|
+| `dotenv` | `.env` file | Render dotenv syntax, write securely, restart or reload consumers |
+| `template` | YAML, JSON, TOML, agent config | Render with a format-aware serializer and validate the result |
+| `file` | Secret/config file | Write with restrictive permissions and generation metadata |
+| `docker-compose` | Compose environment or secret mount | Update configuration and recreate affected services |
+| `kubernetes` | Secret or external-secret resource | Apply desired secret reference/value and verify workload rollout |
+| `process-env` | Child process environment | Inject at process creation; an existing process environment is not mutated |
+| `agent-runtime` | Agent configuration/runtime launch | Inject credentials at launch or through a trusted runtime integration |
+
+For `.env` files, the preferred safe-write sequence is to render to a
+restricted temporary file in the destination directory, validate permissions
+and content, atomically replace the destination where supported, then restart
+or reload the consumer and verify its connection. Atomic file replacement does
+not make the entire multi-provider rotation atomic.
+
+If KeyTurns supports updating an existing `.env` file rather than rendering a
+complete template, it must preserve explicitly unmanaged entries and clearly
+identify which keys it owns. The initial implementation should prefer
+fully-managed templates because they are deterministic and easier to audit.
 
 ---
 
@@ -543,7 +695,7 @@ flowchart TD
     S --> A["Agent runtime"]
     S --> M["MCP gateway"]
     S --> D["Database consumers"]
-    D --> H["sys01 application"]
+    D --> H["HEMS application"]
     A --> H
     M --> H
 ```
@@ -564,6 +716,8 @@ A component may have more than one credential and more than one consumer. The gr
 ## 10. Adapter architecture
 
 Avoid a single oversized provider trait. Separate credential lifecycle, delivery, consumer verification, and component health.
+
+Credential lifecycle adapters create, discover, validate, and revoke credentials at providers. Delivery adapters resolve declared bindings, render output templates, and stage/activate generation-specific configuration at destinations. The vault supplies secret material but does not write `.env` files or manage consumer restarts.
 
 Illustrative Rust interfaces:
 
@@ -598,8 +752,8 @@ pub trait CredentialLifecycle: Send + Sync {
 pub trait CredentialDelivery: Send + Sync {
     async fn stage(
         &self,
-        credential: &CredentialRef,
-        consumer: &ConsumerId,
+        output: &OutputDefinition,
+        generation: &GenerationId,
         context: &OperationContext,
     ) -> Result<DeliveryReceipt>;
 
@@ -648,6 +802,9 @@ Adapters should declare capabilities such as:
 - Supports independent revocation verification
 - Supports consumer discovery
 - Supports delivery staging
+- Supports template rendering and declared placeholder bindings
+- Supports secure destination writes and generation-aware drift detection
+- Supports consumer reload/restart or rollout activation
 - Supports activation and rollback
 - Supports idempotent operations
 - Supports credential expiry or leases
@@ -678,18 +835,27 @@ keyturns/
 │   ├── keyturns-state/
 │   ├── keyturns-vault/
 │   ├── keyturns-audit/
-│   ├── keyturns-adapter/
+│   ├── keyturns-adapter/    # Provider, delivery, and verification contracts
+│   ├── keyturns-delivery/   # Placeholder resolution, rendering, output staging
 │   ├── keyturns-runtime/
 │   ├── keyturns-cli/
 │   └── keyturns-mcp/
 ├── adapters/
-│   ├── github/
-│   ├── postgres/
-│   ├── docker/
-│   ├── aws/
-│   ├── cloudflare/
-│   ├── redis/
-│   └── ssh/
+│   ├── providers/
+│   │   ├── github/
+│   │   ├── postgres/
+│   │   ├── redis/
+│   │   ├── aws/
+│   │   ├── cloudflare/
+│   │   └── ssh/
+│   └── delivery/
+│       ├── dotenv/
+│       ├── template/
+│       ├── file/
+│       ├── docker-compose/
+│       ├── process-env/
+│       ├── agent-runtime/
+│       └── kubernetes/
 ├── examples/
 ├── tests/
 │   ├── integration/
@@ -709,7 +875,8 @@ keyturns/
 | `keyturns-state` | Durable journal, operation state, persistence |
 | `keyturns-vault` | Encrypted secret material and opaque references |
 | `keyturns-audit` | Append-only audit events and evidence |
-| `keyturns-adapter` | Adapter traits, capability model, registry |
+| `keyturns-adapter` | Provider lifecycle, delivery, verification traits, capability model, registry |
+| `keyturns-delivery` | Placeholder binding/resolution, format-aware rendering, secure output staging and activation |
 | `keyturns-runtime` | Tokio runtime, task execution, scheduling |
 | `keyturns-cli` | User-facing commands and output |
 | `keyturns-mcp` | Optional MCP interface over the same application services |
@@ -746,7 +913,9 @@ The initial SQLite schema should cover at least:
 - `consumers`
 - `rotations`
 - `rotation_actions`
-- `delivery_receipts`
+- `delivery_outputs` (declared output identity, type, destination metadata)
+- `delivery_bindings` (placeholder-to-credential-reference mapping)
+- `delivery_receipts` (generation, staged/activated state, safe metadata)
 - `verification_evidence`
 - `audit_events`
 
@@ -784,6 +953,9 @@ KeyTurns should account for:
 - Operation idempotency and replay protection
 - Adapter timeouts and process isolation
 - Secure file permissions for local state
+- Restrictive permissions for rendered secret-bearing outputs (normally `0600`)
+- No plaintext secret backups, temporary files left behind, or secret-bearing diffs
+- Strict placeholder resolution and format-aware escaping/serialization
 - Auditable operator identity and approvals
 - Clear reporting of uncertain revocation status
 
@@ -849,6 +1021,12 @@ keyturns kill sys01-dev
 keyturns kill --all
 
 keyturns audit sys01-dev
+
+# Inspect and reconcile rendered destinations
+keyturns delivery list sys01-dev
+keyturns delivery inspect sys01-dev
+keyturns delivery verify sys01-dev
+keyturns delivery reconcile sys01-dev
 ```
 
 The application layer should expose equivalent operations so that CLI, HTTP, automation, and MCP use the same domain and authorization paths.
