@@ -41,6 +41,10 @@ KeyTurns is not merely a secret store or a key generator. Its primary responsibi
 - Support every cloud, SaaS, database, and agent runtime in the first release.
 - Treat rollback as universally possible after external side effects.
 
+### 1.3 Why not only a secrets manager?
+
+Secrets managers store credentials, and some can rotate them. The working hypothesis for KeyTurns is that its distinct value is **evidence that every declared consumer has switched** before the old credential is revoked, across several providers, as one recoverable operation. This should be checked against existing tools before the MVP scope is fixed.
+
 ---
 
 ## 2. Architectural principles
@@ -292,20 +296,36 @@ spec:
     - name: postgres
       type: database
       credentials:
-        - name: database_password
+        - name: app_login          # exposes .username and .password
           provider: postgres
-          vault_ref: vault://sys01-dev/postgres/password
-        - name: database_url
-          provider: derived
-          # Optional derived credential/configuration reference. The URL can
-          # alternatively be assembled directly in an output template.
+          class: mintable
+          roles: [app_a, app_b]    # alternated on each rotation
+          vault_ref: vault://sys01-dev/postgres/app_login
 
     - name: redis
       type: cache
       credentials:
-        - name: password
+        - name: app_user
           provider: redis
-          vault_ref: vault://sys01-dev/redis/password
+          class: mintable
+          username: app
+          vault_ref: vault://sys01-dev/redis/app_user
+
+    - name: source-control
+      type: development-service
+      credentials:
+        - name: access_token
+          provider: github
+          class: operator_replaced
+          vault_ref: vault://sys01-dev/github/access_token
+
+    - name: backend
+      type: application
+      depends_on: [postgres, redis, source-control]
+
+    - name: agent-runtime
+      type: agent-environment
+      depends_on: [postgres]
 
   outputs:
     - name: backend-env
@@ -314,8 +334,10 @@ spec:
       destination: /path/to/proj/.env
       mode: "0600"
       bindings:
-        DATABASE_PASSWORD: postgres.database_password
-        REDIS_PASSWORD: redis.password
+        DATABASE_USER: postgres.app_login.username
+        DATABASE_PASSWORD: postgres.app_login.password
+        REDIS_PASSWORD: redis.app_user.password
+        GITHUB_TOKEN: source-control.access_token
 
     - name: agent-env
       type: dotenv
@@ -323,7 +345,24 @@ spec:
       destination: /path/to/agent/.env
       mode: "0600"
       bindings:
-        DATABASE_PASSWORD: postgres.database_password
+        DATABASE_USER: postgres.app_login.username
+        DATABASE_PASSWORD: postgres.app_login.password
+
+  consumers:
+    - name: backend-service
+      component: backend
+      outputs: [backend-env]
+      reload:
+        type: compose-recreate
+        service: backend
+      cutover_checks: [recreated-after-write, postgres-session-user, health]
+
+    - name: coding-agent
+      component: agent-runtime
+      outputs: [agent-env]
+      reload:
+        type: relaunch
+      cutover_checks: [consumer-ack, postgres-session-user]
 
   rotation:
     strategy: coordinated
@@ -346,6 +385,10 @@ spec:
     max_retries: 3
 ```
 
+A credential reference is `component.credential` with an optional field, such as `.username`. A `vault_ref` names a logical secret, not a version. Each rotation writes a new immutable version under it, and the generation record and delivery receipts store the version used.
+
+Every consumer names the outputs it reads, how it reloads and what proves it has switched. A bound output with no consumer is a validation error.
+
 The `outputs` section describes materialized configuration destinations. Each
 output has a template, a destination, and an explicit `bindings` map. A binding
 maps a placeholder name (without braces) to a credential reference. The same
@@ -367,37 +410,23 @@ values without requiring a separate credential for every composed value.
 Example `templates/backend.env.tpl`:
 
 ```dotenv
-DATABASE_URL=postgres://admin:{DATABASE_PASSWORD}@localhost:5432/mydb
-REDIS_URL=redis://:{REDIS_PASSWORD}@localhost:6379
+DATABASE_URL=postgres://{DATABASE_USER|urlencode}:{DATABASE_PASSWORD|urlencode}@localhost:5432/mydb
+REDIS_URL=redis://app:{REDIS_PASSWORD|urlencode}@localhost:6379
 GITHUB_TOKEN={GITHUB_TOKEN}
 ```
 
-Corresponding manifest bindings:
-
-```yaml
-outputs:
-  - name: backend-env
-    type: dotenv
-    template: ./templates/backend.env.tpl
-    destination: /path/to/proj/.env
-    bindings:
-      DATABASE_PASSWORD: postgres.database_password
-      REDIS_PASSWORD: redis.password
-      GITHUB_TOKEN: github.access_token
-```
-
-After resolving the credential references for the target generation, KeyTurns
-renders every occurrence of each placeholder. The resulting output is
-conceptually:
+With the bindings of `backend-env` in the manifest above, KeyTurns renders every occurrence of each placeholder. The resulting output is conceptually:
 
 ```dotenv
-DATABASE_URL=postgres://admin:generated-db-password@localhost:5432/mydb
-REDIS_URL=redis://:generated-redis-password@localhost:6379
-GITHUB_TOKEN=generated-github-token
+DATABASE_URL=postgres://app_b:generated-db-password@localhost:5432/mydb
+REDIS_URL=redis://app:generated-redis-password@localhost:6379
+GITHUB_TOKEN=operator-supplied-github-token
 ```
 
 The example values above are illustrative only; actual secret values are
 resolved from the vault at runtime and must never be written into the manifest.
+
+The user name is bound as well as the password. A template that hardcodes the user cannot alternate roles, so changing the password would break consumers before cutover.
 
 The binding map is intentionally separate from the destination:
 
@@ -451,17 +480,7 @@ The renderer must enforce these rules:
 8. Preserve unrelated template content. Do not silently merge arbitrary
    untrusted content into a secret-bearing output.
 
-For example, when a password is embedded as a URL component, a template may
-use an explicit URL-encoding transform if the selected template syntax and
-renderer support it:
-
-```text
-postgres://admin:{DATABASE_PASSWORD|urlencode}@db:5432/app
-```
-
-The initial implementation may support only `{VARIABLE}` and add the
-allow-listed transform syntax as a later extension. It must not pretend raw
-string substitution is safe for every syntactic context.
+A placeholder is `{NAME}` or `{NAME|transform}`, where `NAME` matches `[A-Z][A-Z0-9_]*`. Other braces, as in JSON or YAML, are literal text. `{{NAME}}` renders a literal `{NAME}`. The MVP includes one transform, `urlencode`, because connection URLs need it.
 
 A destination is an output, not the authoritative secret store. The vault
 remains the source of secret material; the output is a generation-specific
@@ -492,6 +511,28 @@ If KeyTurns supports updating an existing `.env` file rather than rendering a
 complete template, it must preserve explicitly unmanaged entries and clearly
 identify which keys it owns. The initial implementation should prefer
 fully-managed templates because they are deterministic and easier to audit.
+
+### 5.4 Protecting templates and destinations
+
+Whoever can edit the manifest or a template can redirect a secret to a file they can read. In an agentic environment that may be the agent itself.
+
+- Record the approved hash of the manifest and of each template. A change requires human approval before the next rotation.
+- Write only to destinations under an approved list of directories.
+- Refuse to follow symbolic links at a destination or its temporary file.
+- Show new or changed bindings and destinations in `--dry-run`.
+
+### 5.5 Credential classes
+
+Not every provider lets a program create a replacement. Each credential declares a class, and the adapter must confirm it can support it.
+
+| Class | Replacement | Example | Rotation behavior |
+|---|---|---|---|
+| `mintable` | Created through an API | PostgreSQL role password, Redis ACL password | Fully automated |
+| `operator_replaced` | A person creates it in the provider's console | GitHub personal access token, some vendor API keys | Pauses in `AWAITING_OPERATOR` |
+| `short_lived` | Derived on demand and expires | GitHub App installation token | Reissue; rotate the parent credential on its own plan |
+| `revoke_only` | No replacement is issued by this system | A leaked or retired key | Revoke and verify |
+
+`--dry-run` lists every manual step before anything changes. The operator supplies a new value through a hidden prompt, never a command-line argument. For GitHub, prefer a GitHub App where possible; its private key then needs its own rotation plan. Exposed personal access tokens can be revoked through GitHub's credential revocation endpoint.
 
 ---
 
@@ -563,6 +604,17 @@ Verification should occur at multiple levels:
 
 A successful credential authentication test alone is insufficient to prove that all consumers have migrated.
 
+A stabilization period does not prove it either: an idle consumer, such as a nightly job, may not have used any credential during that time. Each consumer declares the checks that count as evidence:
+
+| Check | What it shows | Limit |
+|---|---|---|
+| `recreated-after-write` | The process started after the output was written | Not that it read that file |
+| `consumer-ack` | The consumer reports the generation it loaded | Trusts the consumer |
+| `postgres-session-user` | The new role has sessions and the old role has none (`pg_stat_activity`) | Shared roles hide which consumer connected |
+| `health` | The consumer works | Not which credential it uses |
+
+Redis does not report which password a connection used, so Redis cutover relies on process and consumer evidence. A required consumer without sufficient evidence blocks the commit.
+
 ### Phase 5: Commit and revoke
 
 - Persist the commit decision and target generation.
@@ -573,6 +625,11 @@ A successful credential authentication test alone is insufficient to prove that 
 - Mark the operation complete only when its required postconditions are satisfied.
 
 The engine must distinguish a provider accepting a revocation request from proof that the old credential is no longer accepted.
+
+Revoking a credential does not necessarily end sessions it already opened:
+
+- **PostgreSQL:** sessions survive a password change. Both roles are members of one group role that holds the privileges. To revoke the old role, set `NOLOGIN`, clear its password, then terminate its backends with `pg_terminate_backend`.
+- **Redis:** an ACL user can hold several passwords. Add the new one before cutover and remove the old one after. Authenticated connections stay open, so close them if the policy requires it.
 
 ---
 
@@ -614,6 +671,15 @@ For suspected compromise.
 
 Emergency mode must be separately authorized. It must not be treated as an ordinary retry of coordinated rotation.
 
+Protocol for `keyturns kill`:
+
+1. Run from the cached inventory. Discovery failures do not block it.
+2. Stop any rotation in progress, then revoke **both** the previous and the newly prepared credentials.
+3. Continue past individual failures and retry them separately.
+4. End existing sessions, not only future logins.
+5. Revoke KeyTurns' own access last.
+6. Report failed and unconfirmed revocations, and warn that an attacker may have created credentials that were never registered.
+
 ---
 
 ## 8. State machine and durability
@@ -640,6 +706,8 @@ Additional states:
 - `NEEDS_ATTENTION`: automatic recovery is unsafe or insufficient.
 - `CANCELLED`: cancellation was accepted before an irreversible boundary.
 - `PARTIALLY_REVOKED`: some old credentials were revoked while others remain unresolved.
+- `AWAITING_OPERATOR`: a person must create or confirm something before the operation can continue.
+- `COMPLETED_UNVERIFIED`: revocation was accepted, but the provider offers no way to verify it. This is not reported as full success.
 
 The exact state model should distinguish operation state from individual action state. A system rotation can be in `PROPAGATING` while several actions are `SUCCEEDED`, `RETRYING`, or `FAILED`.
 
@@ -724,10 +792,19 @@ Illustrative Rust interfaces:
 ```rust
 #[async_trait::async_trait]
 pub trait CredentialLifecycle: Send + Sync {
+    fn capabilities(&self) -> AdapterCapabilities;
+
     async fn discover(
         &self,
         scope: &ComponentScope,
     ) -> Result<Vec<CredentialDescriptor>>;
+
+    /// Reports what the provider holds for an action whose result is unknown.
+    async fn reconcile(
+        &self,
+        action: &ActionRecord,
+        context: &OperationContext,
+    ) -> Result<ProviderState>;
 
     async fn prepare(
         &self,
@@ -753,7 +830,7 @@ pub trait CredentialDelivery: Send + Sync {
     async fn stage(
         &self,
         output: &OutputDefinition,
-        generation: &GenerationId,
+        versions: &BindingVersions, // credential version for each binding
         context: &OperationContext,
     ) -> Result<DeliveryReceipt>;
 
@@ -789,6 +866,8 @@ pub trait ComponentHealth: Send + Sync {
     ) -> Result<HealthReport>;
 }
 ```
+
+`rollback` re-renders the previous credential versions from the vault. It never relies on a plaintext backup of the destination.
 
 These are conceptual interfaces. The final API should define error categories, timeouts, cancellation semantics, idempotency contracts, capability declarations, and secret-handling rules.
 
@@ -978,9 +1057,19 @@ An agent-facing interface should authorize system-level operations according to 
 
 The MCP interface should reuse the same authorization and application services as the CLI. It must not create a second, weaker security path.
 
+### 13.5 KeyTurns' own credentials and trust boundary
+
+Provider admin credentials and the vault key sit outside the systems they manage. Before real adapters are used, the design must state:
+
+- Who rotates each of them, how often and with what procedure.
+- What to do if one leaks, including when KeyTurns itself can no longer be trusted.
+- Which OS user runs KeyTurns. An agent running as the same user may be able to read the vault key or drive the local daemon, so the two should be separated.
+
 ---
 
 ## 14. Failure semantics and recovery matrix
+
+This matrix applies to normal rotation. Emergency mode follows §7.3.
 
 | Failure | Expected behavior |
 |---|---|
@@ -1011,6 +1100,7 @@ keyturns system inspect sys01-dev
 
 keyturns rotate sys01-dev --dry-run
 keyturns rotate sys01-dev
+keyturns rotate sys01-dev --mode rolling
 keyturns rotate --all
 
 keyturns status sys01-dev
@@ -1028,6 +1118,8 @@ keyturns delivery inspect sys01-dev
 keyturns delivery verify sys01-dev
 keyturns delivery reconcile sys01-dev
 ```
+
+`--mode` overrides the manifest strategy for one run. `rotate --all` rotates systems one at a time in name order and stops at the first system that does not complete. `resume` prompts for any value an operator must supply.
 
 The application layer should expose equivalent operations so that CLI, HTTP, automation, and MCP use the same domain and authorization paths.
 
@@ -1101,7 +1193,7 @@ Property-based and model-based tests should explore concurrent operations and un
 
 ### Phase 1 — Simulated engine
 
-- Build the Rust workspace.
+- Build the Rust workspace, starting with three or four crates and splitting them as boundaries settle.
 - Implement SQLite journal.
 - Implement planner and durable orchestration.
 - Implement simulated lifecycle, delivery, and verification adapters.
@@ -1111,9 +1203,9 @@ Property-based and model-based tests should explore concurrent operations and un
 
 ### Phase 2 — Initial real adapters
 
-- PostgreSQL credential lifecycle.
-- GitHub credential lifecycle where supported by the selected credential type and permissions.
-- Docker consumer propagation and restart.
+1. PostgreSQL alternating roles, with `dotenv` delivery and Docker Compose service recreation.
+2. Redis ACL password overlap.
+3. GitHub as an `operator_replaced` credential, to test the manual path.
 
 **Exit criterion:** a real system can complete an evidence-gated rotation with an auditable result.
 
@@ -1151,7 +1243,7 @@ These should be resolved through implementation spikes rather than assumed:
 - Manifest is the declared source of truth; adapters can add observed inventory and report drift.
 - KeyTurns stores credential material only when needed and supports external vault references.
 - Dynamic consumers must register and deregister through explicit lifecycle hooks or adapters.
-- Use component-level credential generations with a system-level generation/commit record if components cannot rotate atomically.
+- Use component-level credential generations with a system-level generation/commit record if components cannot rotate atomically. Delivery receipts record the credential version for each binding, since one file can mix components.
 - Permit one normal rotation per system; emergency revocation can preempt it under explicit policy.
 - Start with a local daemon/CLI architecture and SQLite.
 - Unsupported safe-rotation capabilities must be surfaced in dry-run and require an explicit policy decision.
